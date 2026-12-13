@@ -29,3 +29,5 @@ jobs:
           awg-chain-easy:ci /app/server.js --initialize
       - name: Start the VPN service and exercise the live API
         run: bash server/test/run.sh awg-chain-easy:ci
+      - name: Verify DNS fallback and routing across isolated AWG tunnels
+        run: bash server/test/namespace-proof/run.sh awg-chain-easy:ci /tests/namespace-routing.test.js

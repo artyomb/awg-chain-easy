@@ -62,6 +62,7 @@ const settings = {
   https: env('WEBUI_HTTPS', 'false'),
   trustedProxies: trustedProxies(env('TRUSTED_PROXY_IPS', '')),
   dnsUpstream: env('DNS_UPSTREAM', '1.1.1.1'),
+  dnsFallback: env('DNS_FALLBACK', null),
   dnsTtlMin: integerEnv('DNS_TTL_MIN', 30, 1, 86400),
   dnsTtlMax: integerEnv('DNS_TTL_MAX', 86400, 1, 604800),
 };
@@ -491,7 +492,10 @@ async function api(request, response, url) {
     return send(response, 200, `${JSON.stringify(state, null, 2)}\n`, 'application/json; charset=utf-8', { 'Content-Disposition': 'attachment; filename="wg0.json"' });
   }
 
-  if (url.pathname === '/api/routing' && request.method === 'GET') return send(response, 200, routing.snapshot());
+  if (url.pathname === '/api/routing' && request.method === 'GET') {
+    // A failover can still be applying the kernel route while the selection is being saved.
+    return send(response, 200, await routing.enqueue(() => routing.snapshot()));
+  }
   if (url.pathname === '/api/routing/upstreams' && request.method === 'POST') {
     const upstream = await routing.addUpstream(await readJson(request));
     return send(response, 201, { id: upstream.id });
@@ -632,6 +636,7 @@ async function main() {
     ],
     mtu: settings.mtu,
     dnsUpstream: settings.dnsUpstream,
+    dnsFallback: settings.dnsFallback,
     dnsTtlMin: settings.dnsTtlMin,
     dnsTtlMax: settings.dnsTtlMax,
   });

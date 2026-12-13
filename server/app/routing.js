@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { isIPv4 } = require('node:net');
 const { DnsPolicyProxy } = require('./dns-proxy');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
@@ -103,6 +104,12 @@ function routeMark(route, routingState) {
   return upstream ? upstream.mark : BLOCK_MARK;
 }
 
+const nativeUpstream = { daemon: 'wireguard-go', command: 'wg', quick: 'wg-quick', socketDir: '/var/run/wireguard' };
+const amneziaUpstream = { daemon: 'amneziawg-go', command: 'awg', quick: 'awg-quick', socketDir: '/var/run/amneziawg' };
+function upstreamDriver(protocol) {
+  return protocol === 'WG' ? nativeUpstream : amneziaUpstream;
+}
+
 function policySetName(policy) {
   return `p_${policy.id.replace(/-/g, '').slice(0, 12)}`;
 }
@@ -112,7 +119,7 @@ function shellNftString(value) {
 }
 
 class RoutingManager {
-  constructor({ inboundInterfaces, downstreamNetworks, downstreamAddresses, mtu, dnsUpstream, dnsTtlMin, dnsTtlMax, inboundPorts = [53, 51820, 51822, 51823], upstreamPorts = portRange() }) {
+  constructor({ inboundInterfaces, downstreamNetworks, downstreamAddresses, mtu, dnsUpstream, dnsFallback, dnsTtlMin, dnsTtlMax, inboundPorts = [53, 51820, 51822, 51823], upstreamPorts = portRange() }) {
     this.inboundInterfaces = inboundInterfaces;
     this.inboundPorts = inboundPorts;
     this.upstreamPorts = upstreamPorts;
@@ -120,6 +127,8 @@ class RoutingManager {
     this.downstreamAddresses = downstreamAddresses;
     this.mtu = mtu;
     this.dnsUpstream = dnsUpstream;
+    if (dnsFallback && !isIPv4(dnsFallback)) throw new Error('DNS_FALLBACK must be an IPv4 address');
+    this.dnsFallback = dnsFallback && dnsFallback !== dnsUpstream ? dnsFallback : null;
     this.dnsTtlMin = dnsTtlMin;
     this.dnsTtlMax = dnsTtlMax;
     this.state = null;
@@ -164,18 +173,28 @@ class RoutingManager {
   validateUpstreamConfig(config) {
     if (typeof config !== 'string' || config.length < 80 || config.length > 131072) throw httpError('Upstream config must contain 80-131072 characters');
     const parsed = parseIni(config);
-    const requiredInterface = ['PrivateKey', 'Address', 'Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'H1', 'H2', 'H3', 'H4'];
-    const requiredPeer = ['PublicKey', 'Endpoint', 'AllowedIPs'];
-    for (const key of requiredInterface) if (!parsed.Interface[key]) throw httpError(`Upstream config is missing Interface ${key}`);
-    for (const key of requiredPeer) if (!parsed.Peer[key]) throw httpError(`Upstream config is missing Peer ${key}`);
-    const v3Fields = ['HeaderProtectionKey', 'S3', 'S4'];
-    const isV3 = v3Fields.some((key) => parsed.Interface[key]);
-    if (isV3) {
-      for (const key of v3Fields) if (!parsed.Interface[key]) throw httpError(`AWG 3 upstream config is missing Interface ${key}`);
-      for (const key of ['S1', 'S2', 'S3', 'S4']) if (!/^\d+$/.test(parsed.Interface[key]) || Number(parsed.Interface[key]) < 12) throw httpError(`AWG 3 requires ${key} to be at least 12`);
-    } else {
-      for (const key of ['S1', 'S2']) if (!/^\d+$/.test(parsed.Interface[key])) throw httpError(`Legacy AWG upstream ${key} must be an unsigned integer`);
+    const iface = parsed.Interface;
+    const awgFields = ['Jc', 'Jmin', 'Jmax', 'S1', 'S2', 'H1', 'H2', 'H3', 'H4'];
+    const has = (key) => Object.hasOwn(iface, key);
+    const protectedFields = ['HeaderProtectionKey', 'ContentPaddingAddition', 'RandomTrailers',
+      'DisableCookies', 'RekeyAfterTime', 'RekeyTimeout', 'RejectAfterTime', 'KeepaliveTimeout', 'MaxHandshakeAttempts'];
+    const protectedProfile = protectedFields.some(has);
+    const extendedPadding = has('S3') || has('S4');
+    const amnezia = protectedProfile || extendedPadding || awgFields.some(has)
+      || Object.keys(iface).some((key) => /^I[1-5]$/i.test(key));
+    const requiredInterface = ['PrivateKey', 'Address', ...(amnezia ? awgFields : [])];
+    if (protectedProfile || extendedPadding) requiredInterface.push('S3', 'S4');
+    if (protectedProfile) requiredInterface.push('HeaderProtectionKey');
+    for (const key of requiredInterface) if (!iface[key]) throw httpError(`Upstream config is missing Interface ${key}`);
+    for (const key of ['PublicKey', 'Endpoint', 'AllowedIPs']) if (!parsed.Peer[key]) throw httpError(`Upstream config is missing Peer ${key}`);
+    for (const key of ['S1', 'S2', 'S3', 'S4'].filter(has)) {
+      if (!/^\d+$/.test(iface[key]) || Number(iface[key]) > 65535) throw httpError(`Invalid upstream ${key}`);
+      if (protectedProfile && Number(iface[key]) < 12) throw httpError(`AWG 3 requires ${key} to be at least 12`);
     }
+    let protocol = 'WG';
+    if (amnezia) protocol = 'AWG';
+    if (extendedPadding) protocol = 'AWG2';
+    if (protectedProfile) protocol = 'AWG3';
     const address = parsed.Interface.Address.split(',').map((item) => item.trim()).find((item) => /^\d+\.\d+\.\d+\.\d+\/\d+$/.test(item));
     if (!address) throw httpError('Upstream config requires an IPv4 Interface Address');
     validateNetwork(address);
@@ -188,7 +207,7 @@ class RoutingManager {
     const mtu = parsed.Interface.MTU ? Number(parsed.Interface.MTU) : this.mtu;
     if (!Number.isInteger(mtu) || mtu < 576 || mtu > 9000) throw httpError('Upstream MTU is invalid');
     const port = listenPort(parsed.Interface.ListenPort);
-    return { parsed, address, mtu, listenPort: port, protocol: isV3 ? 'AWG3' : 'AWG' };
+    return { parsed, address, mtu, listenPort: port, protocol };
   }
 
   reservedAddresses() {
@@ -211,26 +230,15 @@ class RoutingManager {
       ...[...this.runtime.values()].flatMap((runtime) => runtime.network ? [runtime.network.transit.network] : [])]);
   }
 
-  async validateWithAwgQuick(config) {
+  async stripUpstreamConfig(config, protocol) {
+    // Both tools require a short interface basename. Keep the saved UUID private.
     const temporary = `/tmp/av${crypto.randomBytes(4).toString('hex')}.conf`;
-    await fsp.writeFile(temporary, config, { mode: 0o600 });
+    const { quick } = upstreamDriver(protocol);
+    await fsp.writeFile(temporary, config, { mode: 0o600, flag: 'wx' });
     try {
-      try { run('awg-quick', ['strip', temporary]); }
-      catch (_) { throw httpError('Upstream configuration was rejected by awg-quick'); }
-    } finally {
-      await fsp.unlink(temporary).catch(() => {});
-    }
-  }
-
-  async stripUpstreamConfig(upstream, config) {
-    // awg-quick derives an interface name from the config basename and rejects
-    // UUID-based storage paths. Use the already allocated, valid auN name only
-    // for stripping; the persistent secret remains under its opaque ID.
-    const temporary = `/tmp/${upstream.interface}.conf`;
-    await fsp.writeFile(temporary, config, { mode: 0o600 });
-    try {
-      try { return run('awg-quick', ['strip', temporary]); }
-      catch (_) { throw new Error('Upstream configuration was rejected by awg-quick'); }
+      return run(quick, ['strip', temporary]);
+    } catch (_) {
+      throw httpError(`Upstream configuration was rejected by ${quick}`);
     } finally {
       await fsp.unlink(temporary).catch(() => {});
     }
@@ -264,8 +272,8 @@ class RoutingManager {
       this.assertUpstreamPortAvailable(port, id);
       const original = await fsp.readFile(this.configPath(id), 'utf8');
       const config = withListenPort(original, port);
-      this.validateUpstreamConfig(config);
-      await this.validateWithAwgQuick(config);
+      const { protocol } = this.validateUpstreamConfig(config);
+      await this.stripUpstreamConfig(config, protocol);
       if (listenPort(parseIni(original).Interface.ListenPort) === port) return;
       try {
         if (upstream.enabled) await this.stopUpstream(upstream);
@@ -310,8 +318,8 @@ class RoutingManager {
     });
   }
 
-  async waitForSocket(interfaceName, child) {
-    const socket = `/var/run/amneziawg/${interfaceName}.sock`;
+  async waitForSocket(interfaceName, child, driver) {
+    const socket = path.join(driver.socketDir, `${interfaceName}.sock`);
     for (let attempt = 0; attempt < 50; attempt += 1) {
       if (!alive(child)) throw new Error('Upstream userspace daemon failed to start');
       try { await fsp.access(socket); return; } catch (_) { await new Promise((resolve) => setTimeout(resolve, 100)); }
@@ -347,22 +355,24 @@ class RoutingManager {
     try {
       runtime.network = new UpstreamNetwork(upstream.slot, this.upstreamTransit(details.address), failed);
       await runtime.network.create(details.mtu);
-      const child = spawn('amneziawg-go', ['-f', upstream.interface], { stdio: ['ignore', 'ignore', 'ignore'] });
+      const driver = upstreamDriver(details.protocol);
+      runtime.driver = driver;
+      const child = spawn(driver.daemon, ['-f', upstream.interface], { stdio: ['ignore', 'ignore', 'ignore'] });
       runtime.child = child;
       child.on('error', () => failed('Unable to start upstream userspace daemon'));
       child.on('exit', () => failed('Upstream userspace daemon exited'));
-      await this.waitForSocket(upstream.interface, child);
-      const stripped = await this.stripUpstreamConfig(upstream, config);
+      await this.waitForSocket(upstream.interface, child, driver);
+      const stripped = await this.stripUpstreamConfig(config, details.protocol);
       const syncFile = `/tmp/${upstream.interface}-setconf.conf`;
       await fsp.writeFile(syncFile, `${stripped}\n`, { mode: 0o600 });
       try {
-        try { run('awg', ['setconf', upstream.interface, syncFile]); }
-        catch (_) { throw new Error('Unable to apply upstream configuration; check its AWG parameters and listen port'); }
+        try { run(driver.command, ['setconf', upstream.interface, syncFile]); }
+        catch (_) { throw new Error('Unable to apply upstream configuration. Check the protocol parameters and listen port.'); }
       } finally { await fsp.unlink(syncFile).catch(() => {}); }
       await runtime.network.attach(upstream.interface, details.address, details.mtu);
-      const endpointOutput = run('awg', ['show', upstream.interface, 'endpoints']);
+      const endpointOutput = run(driver.command, ['show', upstream.interface, 'endpoints']);
       runtime.endpoint = endpointOutput.split(/\s+/)[1] || details.parsed.Peer.Endpoint;
-      runtime.listenPort = Number(run('awg', ['show', upstream.interface, 'listen-port']));
+      runtime.listenPort = Number(run(driver.command, ['show', upstream.interface, 'listen-port']));
       runtime.status = 'up';
       runtime.address = details.address;
     } catch (error) {
@@ -380,7 +390,7 @@ class RoutingManager {
     await stopProcess(runtime?.child);
     await runtime?.network?.destroy();
     tryRun('ip', ['link', 'delete', 'dev', upstream.interface]);
-    await fsp.unlink(`/var/run/amneziawg/${upstream.interface}.sock`).catch(() => {});
+    await fsp.unlink(path.join((runtime?.driver || upstreamDriver(upstream.protocol)).socketDir, `${upstream.interface}.sock`)).catch(() => {});
     this.runtime.set(upstream.id, { status: upstream.enabled ? 'error' : 'disabled', error: null });
   }
 
@@ -421,6 +431,19 @@ class RoutingManager {
       `        iifname ${shellNftString(interfaceName)} meta mark ${BLOCK_MARK} reject with icmp type admin-prohibited`,
       ...Array.from({ length: MAX_UPSTREAMS }, (_, slot) => `        iifname ${shellNftString(interfaceName)} meta mark 0x${(0x201 + slot).toString(16)} oifname != "av${slot}" reject with icmp type admin-prohibited`),
     ]).join('\n');
+    // Only the backup resolver uses the selected route. The existing
+    // default_route chain changes atomically when failover picks another exit.
+    const backupMatch = `ip daddr ${this.dnsFallback} meta l4proto { tcp, udp } th dport 53`;
+    const backupOutput = this.dnsFallback ? `    chain dns_backup_route {
+        type route hook output priority -150; policy accept;
+        ${backupMatch} counter jump default_route
+    }
+    chain dns_backup_guard {
+        type filter hook postrouting priority -10; policy accept;
+        ${backupMatch} oifname != "av*" counter drop
+    }
+` : '';
+    const backupNat = this.dnsFallback ? `        ${backupMatch} oifname "av*" counter masquerade\n` : '';
     const dnsRedirect = this.inboundInterfaces.flatMap((interfaceName) => [
       `        iifname ${shellNftString(interfaceName)} udp dport 53 redirect to :53`,
       `        iifname ${shellNftString(interfaceName)} tcp dport 53 redirect to :53`,
@@ -441,6 +464,7 @@ class RoutingManager {
       `    chain default_route {\n` +
       `        meta mark set ${routeMark(this.effectiveDefaultRoute(), this.state)} ct mark set meta mark\n` +
       `    }\n` +
+      backupOutput +
       `    chain enforce {\n` +
       `        type filter hook forward priority -10; policy accept;\n` +
       `${enforce}\n` +
@@ -451,6 +475,7 @@ class RoutingManager {
       `    }\n` +
       `    chain source_nat {\n` +
       `        type nat hook postrouting priority 100; policy accept;\n` +
+      backupNat +
       `${upstreamNat ? `${upstreamNat}\n` : ''}` +
       `    }\n` +
       `}\n`;
@@ -691,7 +716,7 @@ class RoutingManager {
       if (requestedPort !== undefined) config = withListenPort(config, this.validatePublishedPort(requestedPort));
       const details = this.validateUpstreamConfig(config);
       this.assertUpstreamPortAvailable(details.listenPort);
-      await this.validateWithAwgQuick(config);
+      await this.stripUpstreamConfig(config, details.protocol);
       const slot = this.allocateSlot();
       const id = crypto.randomUUID();
       const upstream = { id, name: cleanName, protocol: details.protocol, enabled: true, failoverPriority: priority, slot, interface: `au${slot}`, table: 201 + slot, mark: `0x${(0x201 + slot).toString(16)}`, createdAt: new Date().toISOString() };
@@ -828,7 +853,7 @@ class RoutingManager {
     let endpoint = runtime.endpoint || null;
     if (runtime.status === 'up') {
       try {
-        const peer = run('awg', ['show', upstream.interface, 'dump']).split('\n')[1];
+        const peer = run((runtime.driver || upstreamDriver(upstream.protocol)).command, ['show', upstream.interface, 'dump']).split('\n')[1];
         if (peer) {
           const fields = peer.split('\t');
           if (fields.length < 8) throw new Error('Incomplete peer status');
@@ -855,7 +880,7 @@ class RoutingManager {
       publishedUpstreamPorts: this.upstreamPorts,
       upstreams: Object.values(this.state.upstreams).map((item) => this.upstreamStats(item)).sort((a, b) => a.slot - b.slot),
       policies: Object.values(this.state.policies).sort((a, b) => a.priority - b.priority),
-      dns: { status: 'running', upstream: this.dnsUpstream, ipv6Supported: false },
+      dns: { status: 'running', upstream: this.dnsUpstream, fallbackViaUpstream: this.dnsFallback, ipv6Supported: false },
     };
   }
 

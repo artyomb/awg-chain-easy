@@ -33,7 +33,7 @@ function frame(packet) {
   return Buffer.concat([prefix, packet]);
 }
 function routing() {
-  return { dnsUpstream: '127.0.0.1', learned: [], matchingDomainPolicy: (domain) => ({ domain }),
+  return { effectiveDefaultRoute: () => ({type: 'upstream'}), dnsUpstream: '127.0.0.1', learned: [], matchingDomainPolicy: (domain) => ({ domain }),
     async addDnsAddresses(policy, addresses, ttl) { this.learned.push({ policy, addresses, ttl }); } };
 }
 async function fixture(t, handler = (request, send) => send(reply(request)), limits = {}) {
@@ -213,4 +213,95 @@ test('TCP connection limits, upstream timeout, and shutdown release sockets', { 
   const pending = assert.rejects(proxy.resolve(query()), /stopped/);
   await proxy.stop(); await pending;
   assert.equal(proxy.pending, 0); assert.equal(proxy.exchanges.size, 0);
+});
+
+test('Primary success, NODATA and NXDOMAIN never contact the secondary', async () => {
+  const state = routing();
+  const proxy = new DnsPolicyProxy(state, { fallback: '127.0.0.2' });
+  for (const flags of [0x8180, 0x8183]) {
+    const calls = [];
+    proxy.exchange = async (q, transport, destination) => {
+      calls.push(destination);
+      return reply(q, [], flags);
+    };
+    assert.deepEqual(await proxy.resolve(query()), reply(query(), [], flags));
+    assert.deepEqual(calls, ['127.0.0.1']);
+  }
+  assert.equal(proxy.pending, 0);
+});
+
+test('DNS SERVFAIL, silence and TCP failure retry at a second resolver with validation and ID restoration', {timeout: 4000}, async (t) => {
+  let silent = false;
+  const { proxy, state } = await fixture(t, (q, send) => {
+    if (!silent) send(reply(q, [], 0x8182));
+  }, { fallbackAfterMs: 65, timeoutMs: 800 });
+  proxy.fallback = '127.0.0.2';
+  const u = dgram.createSocket('udp4');
+  u.bind(proxy.upstreamPort, '127.0.0.2'); await once(u, 'listening');
+  t.after(() => u.close());
+  u.on('message', (q, peer) => {
+    u.send(reply(query('wrong.example', q.readUInt16BE(0))), peer.port, peer.address);
+    u.send(reply(q), peer.port, peer.address);
+  });
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', (b) => socket.end(frame(reply(b.subarray(2)))));
+  });
+  server.listen(proxy.upstreamPort, '127.0.0.2'); await once(server, 'listening');
+  t.after(() => server.close());
+  for (const kind of ['udp','tcp','udp','tcp']) {
+    assert.deepEqual(await proxy.resolve(query(), 'example', kind), reply(query()));
+    if (kind === 'tcp') silent = true;
+    assert.equal(proxy.pending, 0);
+    assert.equal(proxy.exchanges.size, 0);
+  }
+  assert.equal(state.learned.length,4);
+});
+
+test('Concurrent DNS is bounded at 48 per client and 256 total', async () => {
+  const proxy = new DnsPolicyProxy(routing());
+  assert.equal(proxy.limits.perClient, 48);
+  assert.equal(proxy.limits.pending, 256);
+  const releases = [];
+  proxy.forward = q => new Promise(resolve => releases.push(() => resolve(reply(q))));
+  const jobs = Array.from({length: 48}, () => proxy.resolve(query(), 'one'));
+  await assert.rejects(proxy.resolve(query(), 'one'), /limit/);
+  jobs.push(proxy.resolve(query(), 'two'));
+  releases.forEach(fn => fn());
+  await Promise.all(jobs);
+  assert.equal(proxy.pending,0);
+  assert.equal(proxy.clients.size,0);
+});
+
+test('Stopping a proxy while both resolvers are pending cancels both sockets', {timeout: 2000}, async (t) => {
+  const {proxy} = await fixture(t, () => {}, {fallbackAfterMs: 15, timeoutMs: 1000});
+  proxy.fallback = '127.0.0.2';
+  const u = dgram.createSocket('udp4');
+  u.bind(proxy.upstreamPort, '127.0.0.2'); await once(u, 'listening');
+  t.after(() => u.close());
+  const secondary = once(u, 'message');
+  const pending = assert.rejects(proxy.resolve(query()), /stop/i);
+  await secondary;
+  assert.equal(proxy.exchanges.size,2);
+  await proxy.stop(); await pending;
+  assert.equal(proxy.exchanges.size,0);
+  assert.equal(proxy.pending,0);
+});
+test('DNS falls back only through a selected upstream and retains a slow but valid primary', async () => {
+  const state = routing();
+  const proxy = new DnsPolicyProxy(state, {fallback: '127.0.0.2', limits: {fallbackAfterMs: 5}});
+  for (const type of ['blocked','direct','upstream']) {
+    const calls = [];
+    state.effectiveDefaultRoute = () => ({type});
+    proxy.exchange = async (q, transport, destination) => {
+      calls.push(destination);
+      if (destination === '127.0.0.1') { await delay(30); return reply(q); }
+      return reply(q, [], 0x8182);
+    };
+    assert.deepEqual(await proxy.resolve(query()), reply(query()));
+    assert.deepEqual(calls, type === 'upstream' ? ['127.0.0.1','127.0.0.2'] : ['127.0.0.1']);
+  }
+  proxy.exchange = async (q) => reply(q, [], 0x8182);
+  await assert.rejects(proxy.resolve(query()), /SERVFAIL/);
+  assert.equal(proxy.pending, 0);
 });

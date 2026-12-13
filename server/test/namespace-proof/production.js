@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const dgram = require('node:dgram');
 const { RoutingManager } = require('/app/routing');
+const { DnsPolicyProxy, inspectDns } = require('/app/dns-proxy');
 const { probeUpstream } = require('/app/failover');
 
 module.exports = async function production(h) {
@@ -13,7 +14,7 @@ module.exports = async function production(h) {
   const createManager = () => {
     const manager = new RoutingManager({ inboundInterfaces: ['awg3'], downstreamNetworks: ['10.8.3.0/24'],
       downstreamAddresses: () => ['10.8.3.1', '10.8.3.2'], mtu: 1280, dnsUpstream: '203.0.113.53',
-      dnsTtlMin: 30, dnsTtlMax: 86400, inboundPorts: [53, 51820], upstreamPorts: [54323, 54324, 54325] });
+      dnsFallback: '203.0.113.54', dnsTtlMin: 30, dnsTtlMax: 86400, inboundPorts: [53, 51820], upstreamPorts: [54323, 54324, 54325] });
     // Drive real monitor rounds deterministically; the live API suite covers scheduling.
     manager.scheduleFailover = () => {};
     return manager;
@@ -100,6 +101,9 @@ module.exports = async function production(h) {
   });
 
   await step('production monitor fails over and recovers from real UDP outages without direct leaks', async () => {
+    const proxy = new DnsPolicyProxy(routing, { limits: { fallbackAfterMs: 40, timeoutMs: 1500 } });
+    const query = Buffer.from('beef010000010000000000000866616c6c6261636b04746573740000010001', 'hex');
+    const fallbackAddresses = async () => inspectDns(query, await proxy.resolve(query)).addresses;
     await routing.setDefaultRoute({ type: 'upstream', upstreamId: items.A.id });
     await routing.setUpstreamPriority(items.A.id, 10);
     await routing.setUpstreamPriority(items.B.id, 20);
@@ -107,13 +111,16 @@ module.exports = async function production(h) {
       recoveryThreshold: 1, autoFailback: true, targets: ['https://health.test/'] });
     await check();
     assert.equal(routing.effectiveDefaultRoute().upstreamId, items.A.id);
+    assert.deepEqual(await fallbackAddresses(), ['203.0.113.21']);
     transportOutage(['A']);
     await check();
     assert.equal(routing.effectiveDefaultRoute().upstreamId, items.B.id);
+    assert.deepEqual(await fallbackAddresses(), ['203.0.113.22']);
     await request('B');
     transportOutage(['A', 'B']);
     await check();
     assert.equal(routing.effectiveDefaultRoute().type, 'blocked');
+    await assert.rejects(fallbackAddresses(), /timeout/);
     assert.throws(() => inNs('client', 'node', [fixture, 'request']));
     transportOutage(['A']);
     await check();
@@ -121,6 +128,8 @@ module.exports = async function production(h) {
     transportOutage([]);
     await check();
     assert.equal(routing.effectiveDefaultRoute().upstreamId, items.A.id);
+    assert.deepEqual(await fallbackAddresses(), ['203.0.113.21']);
+    await proxy.stop();
     await request('A');
     assert.equal(directCount(), 0);
   });

@@ -59,6 +59,7 @@ services:
       WEBUI_HTTPS: ${WEBUI_HTTPS:-false}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
       DNS_UPSTREAM: ${DNS_UPSTREAM:-1.1.1.1}
+      DNS_FALLBACK: ${DNS_FALLBACK:-}
       DNS_TTL_MIN: ${DNS_TTL_MIN:-30}
       DNS_TTL_MAX: ${DNS_TTL_MAX:-86400}
       JC: ${JC:-6}

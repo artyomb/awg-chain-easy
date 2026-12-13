@@ -33,7 +33,8 @@ if (mode === 'hold') {
     }
   });
   const dns = dgram.createSocket('udp4');
-  dns.on('message', (query, remote) => {
+  const fallback = dgram.createSocket('udp4');
+  function respond(socket, query, remote) {
     let end = 12;
     while (end < query.length && query[end] !== 0) end += query[end] + 1;
     end += 5;
@@ -45,9 +46,16 @@ if (mode === 'hold') {
     header.writeUInt16BE(1, 6);
     header.writeUInt16BE(0, 8);
     header.writeUInt16BE(0, 10);
-    dns.send(Buffer.concat([header, query.subarray(12, end), answer]), remote.port, remote.address);
+    if (socket === fallback) answer[answer.length - 1] = { A: 21, B: 22, DIRECT: 23 }[label];
+    socket.send(Buffer.concat([header, query.subarray(12, end), answer]), remote.port, remote.address);
+  }
+  dns.on('message', (query, remote) => {
+    // Drop only the fallback test name. Health probes must keep working.
+    if (query.subarray(13, 21).toString() !== 'fallback') respond(dns, query, remote);
   });
-  server.listen(443, '0.0.0.0', () => dns.bind(53, '203.0.113.53', () => console.log('ready')));
+  fallback.on('message', (query, remote) => respond(fallback, query, remote));
+  server.listen(443, '0.0.0.0', () => dns.bind(53, '203.0.113.53', () =>
+    fallback.bind(53, '203.0.113.54', () => console.log('ready'))));
 } else if (mode === 'request' || mode === 'stream') {
   const req = https.get({ hostname: process.argv[3] || '203.0.113.10', servername: 'health.test', port: 443,
     path: mode === 'stream' ? '/stream' : '/', ca: cert(), agent: false }, (res) => {
@@ -234,6 +242,7 @@ if (mode === 'hold') {
         ip(name, ['address', 'add', '203.0.113.10/32', 'dev', 'lo']);
         ip(name, ['address', 'add', '203.0.113.11/32', 'dev', 'lo']);
         ip(name, ['address', 'add', '203.0.113.53/32', 'dev', 'lo']);
+        ip(name, ['address', 'add', '203.0.113.54/32', 'dev', 'lo']);
         const service = launch('node', [__filename, 'service', label], name);
         await eventually(() => service.output.includes('ready'), `HTTPS/DNS ${label}`);
       }

@@ -293,7 +293,9 @@ function renderPolicies(policies, upstreams) {
 function renderRouting(routing) {
   publishedUpstreamPorts = routing.publishedUpstreamPorts || [];
   elements['upstream-port-hint'].textContent = `${publishedPortsHint()} Leave blank to preserve the imported setting.`;
-  elements['dns-upstream'].textContent = routing.dns.upstream;
+  elements['dns-upstream'].textContent = routing.dns.fallbackViaUpstream
+    ? `${routing.dns.upstream} · Fallback via tunnel ${routing.dns.fallbackViaUpstream}`
+    : routing.dns.upstream;
   elements['upstream-count'].textContent = routing.upstreams.length;
   elements['policy-count'].textContent = routing.policies.length;
   updateRouteSelect(elements['default-route'], routing.upstreams, defaultRouteDirty ? undefined : routeValue(routing.defaultRoute));

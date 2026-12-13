@@ -17,8 +17,8 @@ Existing AWG3 profiles continue to use their current settings; the optional
 - Create, view, and download AWG3, AWG2, or native WireGuard profiles and display configuration QR codes.
 - Show latest handshake, endpoint, and transfer counters.
 - Show the running container's AmneziaWG server image version in the Web UI.
-- Import up to eight third-party AWG 3 or legacy AWG client configs as upstream
-  tunnels.
+- Import up to eight native WireGuard, legacy AWG, AWG 2 or AWG 3 client profiles
+  as upstream tunnels.
 - Route by domain or IPv4 CIDR to an upstream, directly to the server uplink,
   or to a fail-closed blocked destination.
 - Isolate each upstream in its own network namespace, supporting duplicate tunnel addresses.
@@ -127,7 +127,7 @@ not need public firewall access when using loopback binding.
 
 Open the **Routing** page after signing in. The normal setup sequence is:
 
-1. Import each provider's AWG client `.conf` under **Upstream tunnels**.
+1. Import each provider's WireGuard or AmneziaWG client `.conf` under **Upstream tunnels**.
 2. Create policies containing domains, IPv4 networks, or both.
 3. Choose `Direct`, `Blocked`, or an imported upstream as the destination.
 4. Set the default route used when no policy matches.
@@ -136,10 +136,11 @@ Lower priority numbers win. A plain domain such as `example.com` matches the
 apex and its subdomains; `*.example.com` matches subdomains only. Networks use
 CIDR notation, for example `203.0.113.0/24` or `198.51.100.20/32`.
 
-Imported configs must have exactly one peer, an IPv4 interface address, the
-complete AWG parameter set for their protocol version, and
-`AllowedIPs = 0.0.0.0/0`. AWG 3 profiles additionally require the
-header-protection key and `S3`/`S4`. Hook commands and executable `wg-quick`
+Imported configs must have exactly one peer, an IPv4 interface address and
+`0.0.0.0/0` in `AllowedIPs`. Plain WireGuard profiles run with `wireguard-go`.
+AmneziaWG profiles require `Jc`, `Jmin`, `Jmax`, `S1`, `S2` and `H1` through `H4`.
+AWG 2 adds the `S3` and `S4` pair. AWG 3 requires `HeaderProtectionKey` and
+all four padding values must be at least 12. Hook commands and executable `wg-quick`
 directives are rejected. The upstream endpoint must be an IPv4 address or
 hostname. If an enabled upstream is unavailable, its routing table contains a
 `prohibit default`; matching traffic fails closed instead of escaping through
@@ -173,7 +174,7 @@ negative and truncated replies never add addresses. TCP client queries use TCP
 upstream and support fragmented and pipelined messages. Query matching follows
 [RFC 5452 section 9.1](https://www.rfc-editor.org/rfc/rfc5452.html#section-9.1).
 
-The proxy allows 256 outstanding queries overall and 16 per client IP, with a
+The proxy allows 256 outstanding queries overall and 48 per client IP, with a
 four-second upstream deadline. TCP is limited to 128 connections overall, eight
 per client, and 131,074 bytes of queued input per connection. Incomplete
 frames have a five-second read deadline and idle connections close after ten
@@ -193,7 +194,29 @@ Important limitations:
   reconnect after changing a policy to apply it immediately.
 
 The default `WG_DEFAULT_DNS=auto` writes the AWG server tunnel address into new
-client profiles. `DNS_UPSTREAM` selects the IPv4 resolver used by the proxy.
+client profiles. `DNS_UPSTREAM` selects the primary IPv4 resolver. The DNS proxy
+sends these queries directly from the server.
+
+### Optional DNS fallback
+
+Set two distinct IPv4 addresses in `server/.env` and recreate the container
+to enable fallback. For example, to use Google DNS directly and Cloudflare
+through the current upstream tunnel, set
+
+```dotenv
+DNS_UPSTREAM=8.8.8.8
+DNS_FALLBACK=1.1.1.1
+```
+
+The proxy sends the same query to the second resolver after 350 ms without a
+reply, or immediately on a connection failure or SERVFAIL. Both attempts
+share the four-second deadline. The first valid response wins. A prompt
+NXDOMAIN or empty successful answer ends the lookup without a retry.
+
+The backup follows the selected upstream when failover switches tunnels.
+Direct and Blocked routes disable backup queries. Leave `DNS_FALLBACK` empty
+to keep using just the primary resolver. Tunnel health probes continue to
+use `DNS_UPSTREAM` through the tunnel under test.
 
 ## Default-route failover
 

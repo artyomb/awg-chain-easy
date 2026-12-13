@@ -13,7 +13,8 @@ test('isolated upstream addresses and client reservations through the live API',
   const passwordHash = execFileSync('node', ['/app/hash-password.js'], { input: password, encoding: 'utf8' }).trim();
   const service = spawn('/usr/local/bin/awg-chain-easy-entrypoint', [], {
     detached: true,
-    env: { ...process.env, WG_HOST: '127.0.0.1', WG_PERSISTENT_KEEPALIVE: '0', PASSWORD_HASH: passwordHash },
+    env: { ...process.env, WG_HOST: '127.0.0.1', WG_PERSISTENT_KEEPALIVE: '0', PASSWORD_HASH: passwordHash,
+      DNS_UPSTREAM: '192.0.2.53', DNS_FALLBACK: '198.51.100.53' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -68,6 +69,27 @@ test('isolated upstream addresses and client reservations through the live API',
 
   let firstUpstream;
   let art;
+  await t.test('native WireGuard and AWG2 exports import, restart and report peer statistics', async () => {
+    const snapshot = async () => (await api('/api/routing')).json();
+    assert.equal((await snapshot()).dns.fallbackViaUpstream, '198.51.100.53');
+    for (const protocol of ['WG', 'AWG2']) {
+      const client = await create(`export-${protocol}`, protocol);
+      const original = await (await api(`/api/wireguard/client/${client.id}/configuration`)).text();
+      const config = original.replace(/^Endpoint = .+$/m, 'Endpoint = 127.0.0.1:59999');
+      await api(`/api/wireguard/client/${client.id}`, 'DELETE');
+      const imported = await (await api('/api/routing/upstreams', 'POST', { name: protocol, config }, 201)).json();
+      const url = `/api/routing/upstreams/${imported.id}`;
+      await api(`${url}/disable`, 'POST');
+      await api(`${url}/enable`, 'POST');
+      const item = (await snapshot()).upstreams.find((entry) => entry.id === imported.id);
+      assert.equal(item.protocol, protocol);
+      assert.equal(item.status, 'up');
+      assert.equal(typeof item.transferRx, 'number');
+      assert.ok(item.listenPort > 0);
+      await api(url, 'DELETE');
+    }
+  });
+
   await t.test('upstream and client can use the same address without changing local allocation', async () => {
     firstUpstream = await upstream('first-upstream', '10.8.3.2');
     art = await create('art');

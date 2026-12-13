@@ -5,7 +5,7 @@ const dgram = require('node:dgram');
 const net = require('node:net');
 
 const LIMITS = Object.freeze({
-  pending: 256, perClient: 16, connections: 128, connectionsPerClient: 8,
+  pending: 256, perClient: 48, fallbackAfterMs: 350, connections: 128, connectionsPerClient: 8,
   tcpBuffer: 131074, timeoutMs: 4000, idleMs: 10000, frameMs: 5000,
 });
 
@@ -138,6 +138,7 @@ function failureResponse(query) {
 class DnsPolicyProxy {
   constructor(routing, options = {}) {
     this.routing = routing;
+    this.fallback = options.fallback ?? routing.dnsFallback;
     this.limits = { ...LIMITS, ...options.limits };
     this.host = options.host ?? '0.0.0.0';
     this.port = options.port ?? 53;
@@ -151,7 +152,47 @@ class DnsPolicyProxy {
     this.exchanges = new Set();
   }
 
-  forward(query, transport = 'udp') {
+  async forward(query, transport = 'udp') {
+    const primary = this.routing.dnsUpstream;
+    if (!this.fallback || this.fallback === primary) return this.exchange(query, transport, primary);
+
+    // Keep an outstanding primary alive when the second resolver starts.
+    // The first validated answer wins. Negative answers (including NXDOMAIN)
+    // are conclusive; a server failure or a lost packet can be retried.
+    const controller = new AbortController();
+    const deadline = Date.now() + this.limits.timeoutMs;
+    const ask = async (server) => {
+      if (this.stopping || controller.signal.aborted) throw new Error('DNS proxy stopped');
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('DNS upstream timeout');
+      const response = await this.exchange(query, transport, server, controller.signal, remaining);
+      if ((response[3] & 15) === 2) throw new Error('DNS upstream SERVFAIL');
+      return response;
+    };
+    let timer;
+    let startFallback;
+    const delayed = new Promise((resolve) => {
+      startFallback = resolve;
+      timer = setTimeout(resolve, this.limits.fallbackAfterMs);
+    });
+    try {
+      const first = ask(primary).catch((error) => { startFallback(); throw error; });
+      const second = delayed.then(() => {
+        if (this.routing.effectiveDefaultRoute?.().type !== 'upstream') {
+          throw new Error('No active DNS fallback route');
+        }
+        return ask(this.fallback);
+      });
+      return await Promise.any([first, second]);
+    } catch (error) {
+      throw error.errors?.[0] ?? error;
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
+  }
+
+  exchange(query, transport, destination, signal, timeoutMs = this.limits.timeoutMs) {
     const outgoing = Buffer.from(query);
     outgoing.writeUInt16BE(crypto.randomInt(65536));
     return new Promise((resolve, reject) => {
@@ -161,6 +202,7 @@ class DnsPolicyProxy {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
+        signal?.removeEventListener('abort', cancel);
         this.exchanges.delete(cancel);
         if (transport === 'tcp') socket.destroy();
         else { try { socket.close(); } catch (_) { /* Not bound yet. */ } }
@@ -172,10 +214,11 @@ class DnsPolicyProxy {
         }
       };
       const cancel = () => finish(new Error('DNS proxy stopped'));
-      const timer = setTimeout(() => finish(new Error('DNS upstream timeout')), this.limits.timeoutMs);
+      const timer = setTimeout(() => finish(new Error('DNS upstream timeout')), timeoutMs);
       this.exchanges.add(cancel);
       socket.on('error', (error) => finish(error));
-      if (this.stopping) return cancel();
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (this.stopping || signal?.aborted) return cancel();
       if (transport === 'tcp') {
         let buffer = Buffer.alloc(0);
         socket.on('close', () => { if (!finished) finish(new Error('DNS upstream closed')); });
@@ -189,7 +232,7 @@ class DnsPolicyProxy {
           const response = buffer.subarray(2, length + 2);
           try { inspectDns(outgoing, response); finish(null, response); } catch (error) { finish(error); }
         });
-        socket.connect(this.upstreamPort, this.routing.dnsUpstream, () => {
+        socket.connect(this.upstreamPort, destination, () => {
           if (finished) return;
           const prefix = Buffer.alloc(2);
           prefix.writeUInt16BE(outgoing.length);
@@ -197,11 +240,11 @@ class DnsPolicyProxy {
         });
       } else {
         socket.on('message', (response, remote) => {
-          if (remote.address !== this.routing.dnsUpstream || remote.port !== this.upstreamPort) return;
+          if (remote.address !== destination || remote.port !== this.upstreamPort) return;
           try { inspectDns(outgoing, response); } catch (_) { return; }
           finish(null, response);
         });
-        socket.connect(this.upstreamPort, this.routing.dnsUpstream, () => {
+        socket.connect(this.upstreamPort, destination, () => {
           if (!finished) socket.send(outgoing, (error) => { if (error) finish(error); });
         });
       }
