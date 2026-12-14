@@ -29,12 +29,15 @@ Existing AWG3 profiles continue to use their current settings; the optional
 - Synchronize peer changes without restarting the tunnel.
 - Bcrypt password authentication, same-site sessions, login throttling, and
   security response headers.
+- Optional [Let's Encrypt HTTPS](#lets-encrypt-https) for a public IPv4 address
+  or DNS name, with automatic certificate renewal and live TLS reload.
 - Responsive desktop table and mobile client layout with light/dark theme
   support.
 
 ## Prepare and start
 
 ```bash
+cd server
 ./prepare.sh vpn.example.com
 ./set-password.sh
 ./manage.sh up
@@ -53,10 +56,67 @@ Use an SSH tunnel:
 ssh -L 51821:127.0.0.1:51821 root@vpn.example.com
 ```
 
-Then open `http://127.0.0.1:51821` locally. For public access, place a TLS
-reverse proxy in front of the loopback listener. Setting
+Then open `http://127.0.0.1:51821` locally. For public access, use the built-in
+Let's Encrypt mode below or a separate TLS reverse proxy. Setting
 `WEBUI_BIND_ADDRESS=0.0.0.0` exposes the plain HTTP login directly and is not
 recommended.
+
+## Let's Encrypt HTTPS
+
+Run the following commands in `server/` after preparing the server and setting
+the password. Enabling this mode publishes the password-protected panel on
+the internet and accepts the [Let's Encrypt Subscriber Agreement](https://letsencrypt.org/repository/).
+The first activation recreates the VPN container, which briefly interrupts
+clients. Certificate renewals leave the tunnels running.
+
+```bash
+./manage.sh letsencrypt enable          # use WG_HOST
+./manage.sh letsencrypt status          # check the live certificate and expiry
+```
+
+For a separate panel name, use `./manage.sh letsencrypt enable panel.example.org`
+with your own lowercase DNS name. A public IPv4 address also works directly.
+This leaves `WG_HOST` and VPN client endpoints unchanged. Open
+`https://<certificate-host>:51821/` once the status check succeeds. The
+HTTPS port follows `PORT` and can be set to `443` before activation.
+
+- Forward TCP **80** and **PORT** to this host and keep both ports available.
+  TCP 80 handles HTTP-01 challenges throughout the certificate lifetime and
+  redirects ordinary page requests to the configured HTTPS address. Ensure
+  DNS records point to the server. The default binding is IPv4 only.
+- If Nginx or another proxy already handles these ports, keep that setup or
+  free the ports before switching. Managed HTTPS uses a separate Certbot
+  container and terminates TLS directly in Node.js. It always sets secure
+  cookies and HSTS and ignores forwarded client addresses.
+- The default `LETSENCRYPT_HOST=` leaves managed HTTPS off. For automated
+  setup, set it to the public IP or DNS name in `.env` and run `./manage.sh up`.
+  `LETSENCRYPT_EMAIL` is optional. Set `LETSENCRYPT_BIND_ADDRESS` to a local
+  IPv4 address to restrict both port bindings. Keep `WEBUI_BIND_ADDRESS=127.0.0.1`
+  for rollback. Use the management scripts so they load the additional
+  `docker-compose.letsencrypt.yml` file and select the correct bindings.
+- [IP certificates](https://letsencrypt.org/2026/03/11/shorter-certs-certbot)
+  use the `shortlived` profile. DNS names use the CA's default profile.
+  Certbot checks every eight hours and retries failures with backoff.
+  The panel loads a matching certificate within 30 seconds. During first
+  issuance the VPN can be healthy while the HTTPS port is still closed.
+  A failed renewal leaves the last loaded certificate in place. Check its
+  expiry and resolve failures before it expires.
+
+```bash
+./manage.sh letsencrypt logs            # follow Certbot output
+./manage.sh letsencrypt test            # staging dry run, no certificate replacement
+./manage.sh letsencrypt renew           # check for renewal now
+./manage.sh letsencrypt disable         # return to the previous loopback mode
+```
+
+Use `disable` before removing these settings. It removes the Certbot container
+and recreates the VPN service with its original Web UI settings. Back up
+the project-scoped Docker volumes `certbot-state` and `panel-tls` as secrets.
+The first holds Certbot's account and certificate history. The VPN service
+has read-only access to the second, containing the HTTP-01 webroot and panel
+certificate bundles. Both volumes survive `disable` and `./manage.sh down`.
+
+## External HTTPS reverse proxy
 
 For an HTTPS reverse proxy, set `WEBUI_HTTPS=true`. Login and logout cookies then
 include `Secure`, and responses include HSTS. Keep it `false` for the documented
@@ -428,6 +488,11 @@ from the locally built image. The upstream `amneziawg-go --version` banner in
 the `3.1.20260828` image still reports `0.0.20250522`.
 
 ## Regression checks
+
+Run `node --test server/test/letsencrypt.test.js` for HTTP-01 and input checks.
+Run `bash server/test/letsencrypt.sh IMAGE_TAG` with the built VPN image for
+an isolated HTTP-01, login and renewal test against Pebble. Append `dns` to
+exercise a DNS name. The test publishes no host ports and uses no public CA.
 
 CI builds from a clean checkout, runs unit and loopback DNS tests in the built
 image, initializes fresh VPN state, and starts all three VPN interfaces for the

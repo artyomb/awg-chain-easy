@@ -1,0 +1,35 @@
+# Loaded by common.sh only when LETSENCRYPT_HOST is configured.
+services:
+  awg-chain-easy:
+    environment:
+      WEBUI_HTTPS: "true"
+      TRUSTED_PROXY_IPS: ""
+    ports:
+      - "${LETSENCRYPT_BIND_ADDRESS:-0.0.0.0}:80:80/tcp"
+    volumes:
+      - panel-tls:/run/panel-tls:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/api/health"]
+
+  letsencrypt:
+    image: certbot/certbot:v5.11.0@sha256:4f127fb6dd85678252f90895a50ff724508d0623f159c8c846fb4203a012b430
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    depends_on:
+      awg-chain-easy:
+        condition: service_healthy
+    environment:
+      LETSENCRYPT_HOST: ${LETSENCRYPT_HOST:?Set LETSENCRYPT_HOST}
+      LETSENCRYPT_EMAIL: ${LETSENCRYPT_EMAIL:-}
+    entrypoint: ["/bin/sh", "/opt/letsencrypt.sh"]
+    volumes:
+      - ./letsencrypt.sh:/opt/letsencrypt.sh:ro
+      - certbot-state:/etc/letsencrypt
+      - panel-tls:/run/panel-tls
+
+volumes:
+  certbot-state:
+  panel-tls:

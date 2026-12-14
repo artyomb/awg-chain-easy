@@ -23,7 +23,13 @@ ensure_docker() {
 }
 
 compose() {
-  docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" -f "$SCRIPT_DIR/docker-compose.yml" "$@"
+  local -a files=(-f "$SCRIPT_DIR/docker-compose.yml")
+  local bind="${WEBUI_BIND_ADDRESS:-127.0.0.1}"
+  if [[ -n ${LETSENCRYPT_HOST:-} ]]; then
+    files+=(-f "$SCRIPT_DIR/docker-compose.letsencrypt.yml")
+    bind="${LETSENCRYPT_BIND_ADDRESS:-0.0.0.0}"
+  fi
+  WEBUI_BIND_ADDRESS="$bind" docker compose --project-directory "$SCRIPT_DIR" --env-file "$ENV_FILE" "${files[@]}" "$@"
 }
 
 set_env_value() {

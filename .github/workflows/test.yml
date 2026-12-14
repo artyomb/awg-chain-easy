@@ -22,6 +22,7 @@ jobs:
           --entrypoint node awg-chain-easy:ci --test
           /tests/connection-settings.test.js /tests/upstream-network.test.js
           /tests/failover.test.js /tests/dns-proxy.test.js /tests/auth.test.js
+          /tests/letsencrypt.test.js
       - name: Initialize fresh VPN state without production credentials
         run: >-
           docker run --rm --network none --security-opt no-new-privileges:true
@@ -29,5 +30,7 @@ jobs:
           awg-chain-easy:ci /app/server.js --initialize
       - name: Start the VPN service and exercise the live API
         run: bash server/test/run.sh awg-chain-easy:ci
+      - name: Issue and rotate an IP certificate with an isolated ACME server
+        run: bash server/test/letsencrypt.sh awg-chain-easy:ci
       - name: Verify DNS fallback and routing across isolated AWG tunnels
         run: bash server/test/namespace-proof/run.sh awg-chain-easy:ci /tests/namespace-routing.test.js

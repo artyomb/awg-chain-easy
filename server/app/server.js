@@ -9,6 +9,7 @@ const { spawnSync } = require('node:child_process');
 const { RoutingManager, DnsPolicyProxy } = require('./routing');
 const { portRange, reverseInitiation, peerConnectionLines } = require('./connections');
 const { LoginGuard, verifyPassword, clientAddress, trustedProxies, sessionCookie } = require('./auth');
+const { validateHost, startManagedUI } = require('./letsencrypt');
 
 const DATA_DIR = '/etc/wireguard';
 const STATE_FILE = path.join(DATA_DIR, 'wg0.json');
@@ -60,6 +61,7 @@ const settings = {
   maxAgeMinutes: integerEnv('MAX_AGE', 720, 1, 525600),
   passwordHash: env('PASSWORD_HASH', ''),
   https: env('WEBUI_HTTPS', 'false'),
+  certificateHost: env('LETSENCRYPT_HOST', ''),
   trustedProxies: trustedProxies(env('TRUSTED_PROXY_IPS', '')),
   dnsUpstream: env('DNS_UPSTREAM', '1.1.1.1'),
   dnsFallback: env('DNS_FALLBACK', null),
@@ -75,6 +77,11 @@ function parseAddressPattern(name, value) {
 if (!settings.host) throw new Error('WG_HOST is required');
 if (!['true', 'false'].includes(settings.https)) throw new Error('WEBUI_HTTPS must be true or false');
 settings.https = settings.https === 'true';
+if (settings.certificateHost) {
+  validateHost(settings.certificateHost, settings.uiPort);
+  settings.https = true;
+  settings.trustedProxies.clear();
+}
 const networkPrefix = parseAddressPattern('WG_DEFAULT_ADDRESS', settings.addressPattern);
 const legacyNetworkPrefix = parseAddressPattern('AWG2_DEFAULT_ADDRESS', settings.legacyAddressPattern);
 const nativeNetworkPrefix = parseAddressPattern('NATIVE_WG_DEFAULT_ADDRESS', settings.nativeAddressPattern);
@@ -644,9 +651,15 @@ async function main() {
   await routing.startAll();
   dnsProxy = new DnsPolicyProxy(routing);
   await dnsProxy.start();
-  const server = http.createServer({ requestTimeout: 10000, headersTimeout: 10000, keepAliveTimeout: 5000 }, handle);
-  server.maxConnections = 128;
-  server.listen(settings.uiPort, '0.0.0.0', () => console.log(`[awg-chain-easy] Web UI listening on port ${settings.uiPort}`));
+  const options = { requestTimeout: 10000, headersTimeout: 10000, keepAliveTimeout: 5000 };
+  let server;
+  if (settings.certificateHost) {
+    server = startManagedUI({ host: settings.certificateHost, port: settings.uiPort, handle, options });
+  } else {
+    server = http.createServer(options, handle);
+    server.maxConnections = 128;
+    server.listen(settings.uiPort, '0.0.0.0', () => console.log(`[awg-chain-easy] Web UI listening on port ${settings.uiPort}`));
+  }
   let closing = false;
   const shutdown = async () => {
     if (closing) return;
